@@ -1,0 +1,190 @@
+name: Build UNKNOWN_BUILD.jar
+
+# Runs on every push to main/master, and by hand from the Actions tab
+# ("Run workflow"). Result: a downloadable UNKNOWN_BUILD.jar (Minecraft 1.7.10,
+# Forge 10.13.4.1614) that goes straight into the mods folder.
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Mod version used by the build (the jar itself is always renamed UNKNOWN_BUILD.jar).
+  VERSION: 0.2.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # JDK 8 compiles the mod (Minecraft 1.7.10 needs Java 8 bytecode).
+      # The build tool itself (Gradle 9) needs a newer JDK, read from
+      # gradle/gradle-daemon-jvm.properties. All of them are installed.
+      - name: Work out which JDKs are needed
+        id: jdks
+        shell: bash
+        run: |
+          daemon=$(sed -n 's/^toolchainVersion=//p' gradle/gradle-daemon-jvm.properties | tr -d '\r')
+          {
+            echo 'java-versions<<EOF'
+            echo 8
+            echo 17
+            echo 21
+            if [ -n "$daemon" ]; then echo "$daemon"; fi
+            echo EOF
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Set up JDKs (8 plus the build tool's)
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ steps.jdks.outputs.java-versions }}
+          distribution: zulu
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          validate-wrappers: true
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      # Downloads Minecraft 1.7.10, Forge 10.13.4.1614 and the mappings, and
+      # prepares the build workspace.
+      - name: Set up the Forge 1.7.10 workspace
+        run: ./gradlew --build-cache --stacktrace setupCIWorkspace
+
+      - name: Compile and package the mod
+        run: ./gradlew --build-cache --stacktrace assemble
+
+      - name: Pick the mod jar and name it UNKNOWN_BUILD.jar
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Files in build/libs:"
+          ls -la build/libs
+          mapfile -d '' jars < <(find build/libs -maxdepth 1 -type f -name '*.jar' \
+            ! -name '*-dev.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' -print0)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one mod jar in build/libs, found ${#jars[@]}"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "${jars[0]}" dist/UNKNOWN_BUILD.jar
+          ls -la dist
+
+      # Cheap but real checks that the jar is a proper Forge 1.7.10 mod.
+      - name: Verify the jar
+        shell: bash
+        run: |
+          set -euo pipefail
+          jar=dist/UNKNOWN_BUILD.jar
+          for f in \
+            mcmod.info \
+            unknownbuild/UnknownBuild.class \
+            unknownbuild/proxy/CommonProxy.class \
+            unknownbuild/proxy/ClientProxy.class \
+            unknownbuild/entity/EntityHerobrine.class \
+            unknownbuild/entity/RenderHerobrine.class \
+            unknownbuild/events/CrossSky.class \
+            unknownbuild/events/HerobrineSpawner.class \
+            unknownbuild/world/ShrineGenerator.class \
+            unknownbuild/menu/GuiUnknownMainMenu.class \
+            assets/unknownbuild/textures/entity/herobrine.png
+          do
+            if ! unzip -l "$jar" "$f" | grep -q "$f"; then
+              echo "::error::Missing from the jar: $f"
+              exit 1
+            fi
+          done
+          info=$(unzip -p "$jar" mcmod.info)
+          echo "$info" | grep -q '"modid": "unknownbuild"' || { echo "::error::mcmod.info has no modid"; exit 1; }
+          if echo "$info" | grep -q '\${'; then echo "::error::mcmod.info still has unexpanded tokens"; exit 1; fi
+          echo "$info" | grep -q '"mcversion": "1.7.10"' || { echo "::error::mcmod.info is not for 1.7.10"; exit 1; }
+          # The jar must use Forge's production (SRG) names, or it would crash in the launcher.
+          # func_70071_h_ is Entity.onUpdate, which EntityHerobrine overrides.
+          unzip -p "$jar" unknownbuild/entity/EntityHerobrine.class | grep -aq func_70071_h_ \
+            || { echo "::error::The jar is not reobfuscated for production Minecraft"; exit 1; }
+          major=$(unzip -p "$jar" unknownbuild/UnknownBuild.class | head -c 8 | od -An -tu1 | awk '{print $8}')
+          echo "Class file major version: $major (52 = Java 8)"
+          if [ "$major" -gt 52 ]; then echo "::error::Classes are newer than Java 8"; exit 1; fi
+          {
+            echo "### UNKNOWN_BUILD.jar"
+            echo "- Size: $(stat -c %s "$jar") bytes"
+            echo "- Minecraft 1.7.10, Forge 10.13.4.1614, Java 8 bytecode (class version $major)"
+            echo "- Production names verified, mcmod.info verified"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # With archive: false the file downloads as UNKNOWN_BUILD.jar itself,
+      # not wrapped in a zip.
+      - name: Publish UNKNOWN_BUILD.jar
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/UNKNOWN_BUILD.jar
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach Gradle reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gradle-reports
+          path: |
+            build/reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # Starts a real Minecraft 1.7.10 + Forge dedicated server with the mod
+      # for a short time. It checks that the mod loads, registers Herobrine and
+      # generates shrines. Client-only parts (menu, crosses, renderer) are NOT
+      # covered. A failure here never blocks the jar above.
+      - name: Server smoke test (non-blocking)
+        id: smoke
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          mkdir -p run/config run/server/config
+          printf 'eula=true\n' > run/eula.txt
+          cp run/eula.txt run/server/eula.txt
+          # Make shrines common so the generator is exercised during the short run.
+          printf 'herobrine {\n    I:shrineRarity=20\n}\n' > run/config/unknownbuild.cfg
+          cp run/config/unknownbuild.cfg run/server/config/unknownbuild.cfg
+          printf 'online-mode=false\n' > run/server.properties
+          cp run/server.properties run/server/server.properties
+          echo stop > run/stop.txt
+          timeout 600 ./gradlew --stacktrace runServer < run/stop.txt 2>&1 | tee server.log || true
+
+          loaded=$(grep -c '\[UNKNOWN BUILD\] Common systems loaded' server.log || true)
+          shrines=$(grep -c '\[UNKNOWN BUILD\] Shrine generated' server.log || true)
+          errors=$(grep -ciE 'unknownbuild.*(exception|error)|(exception|error).*unknownbuild' server.log || true)
+          {
+            echo "### Server smoke test"
+            echo "- Mod loaded: $([ "$loaded" -gt 0 ] && echo yes || echo NO)"
+            echo "- Shrines generated during the run: $shrines"
+            echo "- Log lines mentioning the mod and an error: $errors"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$loaded" -gt 0 ] && [ "$errors" -eq 0 ]
+
+      - name: Attach server log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: server-log
+          path: server.log
+          if-no-files-found: ignore
+          retention-days: 14
